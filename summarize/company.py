@@ -1,214 +1,214 @@
-import logging
-import pandas as pd
-import re
-import ollama
 import concurrent.futures
-from typing import Dict, List, Optional, Tuple
+import logging
+from typing import Dict, List, Optional
+
+import pandas as pd
+
 from config import Config
 from prompts import Prompts
+from summarize.sentiment import SentimentAnalyzer
 from summarize.validator import SummaryValidator
+from utils.llm_client import chat_json
 
 logger = logging.getLogger("StockNewsCrawler")
 
+
 class CompanyAnalyzer:
-    """公司情緒分析器"""
-    
+    """公司新聞展開、相關度加權情緒統計與結構化總結器"""
+
     def __init__(self):
-        self.ollama_model = Config.OLLAMA_MODEL
-        self.name2code = self._load_company_codes()
+        self.llm_model = Config.LLM_MODEL
         self.validator = SummaryValidator()
 
-    def _load_company_codes(self) -> Dict[str, str]:
-        """載入公司代號對照表"""
-        try:
-            company_df = pd.read_csv(Config.COMPANY_CODES_PATH, dtype=str)
-            return dict(zip(company_df["company_name"], company_df["stock_code"]))
-        except FileNotFoundError:
-            logger.error(f"找不到 {Config.COMPANY_CODES_PATH}，無法進行公司代號驗證。")
-            return {}
-        except Exception as e:
-            logger.error(f"讀取公司代號表失敗: {e}")
-            return {}
+    def expand_news_by_company(
+        self,
+        df: pd.DataFrame,
+        include_passing: bool = Config.INCLUDE_PASSING_MENTIONS,
+    ) -> pd.DataFrame:
+        """從結構化 companies 欄位展開新聞數據，每個相關公司一行並計算個股情緒分數"""
+        logger.info("正在展開結構化公司新聞數據...")
 
-    @staticmethod
-    def normalize_company_name(company_name: str) -> str:
-        """標準化公司名稱字串"""
-        return (
-            company_name.strip()
-                    .replace('、', '')
-                    .replace(',', '')
-                    .replace('　', '')
-                    .replace(' ', '')
-                    .replace('-TW', '')
-        )
-    
-    def extract_companies_from_text(self, text: str) -> List[str]:
-        """從文本中提取公司資訊，僅保留正確代號"""
-        if not self.name2code:
-            return []
+        if df.empty or "companies" not in df.columns:
+            return pd.DataFrame()
 
-        companies = []
-        pattern = r'新聞提及公司[：:](.*?)(?=\n|$)'
-        match = re.search(pattern, text)
+        allowed_relevance = {"primary", "secondary"}
+        if include_passing:
+            allowed_relevance.add("passing")
 
-        if match:
-            company_text = match.group(1)
-            company_pattern = r'([^(]+)\((\d+)\)'
-            matches = re.findall(company_pattern, company_text)
+        expanded_rows: List[Dict] = []
+        skipped_passing = 0
 
-            for company_name, stock_code in matches:
-                company_name = self.normalize_company_name(company_name)
-
-                # 如果公司名稱存在於對照表
-                if company_name in self.name2code:
-                    correct_code = self.name2code[company_name]
-                    # 代號符合對照表 → 保留
-                    if stock_code == correct_code:
-                        companies.append(f"{company_name}({stock_code})")
-        return companies
-    
-    def expand_news_by_company(self, df: pd.DataFrame) -> pd.DataFrame:
-        """展開新聞數據，每個公司一行"""
-        logger.info("正在展開新聞數據...")
-        expanded_data = []
-        
         for _, row in df.iterrows():
-            companies = self.extract_companies_from_text(row['summary'])
-            
-            if not companies:
-                expanded_row = row.copy()
-                expanded_row['company'] = None
-                expanded_data.append(expanded_row)
-            else:
-                for company in companies:
-                    expanded_row = row.copy()
-                    expanded_row['company'] = company
-                    expanded_data.append(expanded_row)
-        
-        expanded_df = pd.DataFrame(expanded_data)
+            if not row.get("is_valid_news", True):
+                continue
+
+            companies = row.get("companies") or []
+            for item in companies:
+                relevance = item.get("relevance", "passing")
+                if relevance not in allowed_relevance:
+                    skipped_passing += 1
+                    continue
+
+                sentiment = item.get("sentiment", "neu")
+                confidence = float(item.get("confidence", 0.5))
+                score = SentimentAnalyzer.calculate_score(sentiment, confidence)
+                rel_weight = Config.RELEVANCE_WEIGHTS.get(relevance, 0.6)
+
+                expanded_rows.append(
+                    {
+                        "title": row.get("title", ""),
+                        "summary": row.get("summary", ""),
+                        "company": item["company"],
+                        "stock_code": item["stock_code"],
+                        "company_name": item["company_name"],
+                        "relevance": relevance,
+                        "relevance_weight": rel_weight,
+                        "sentiment": sentiment,
+                        "confidence": confidence,
+                        "final_score": score,
+                        "company_takeaway": item.get("company_takeaway") or row.get("summary", ""),
+                    }
+                )
+
+        expanded_df = pd.DataFrame(expanded_rows)
         if not expanded_df.empty:
-            expanded_df = expanded_df.drop_duplicates(subset=['summary', 'company'])
-            
-        logger.info(f"展開後數據行數: {len(expanded_df)}筆")
+            expanded_df = expanded_df.drop_duplicates(subset=["title", "company"]).reset_index(drop=True)
+
+        logger.info(
+            f"展開後有效個股新聞筆數: {len(expanded_df)} 筆"
+            + (f"（已排除 {skipped_passing} 筆順帶提及 passing）" if skipped_passing else "")
+        )
         return expanded_df
-    
+
     def calculate_company_sentiment_stats(self, expanded_df: pd.DataFrame) -> pd.DataFrame:
-        """計算公司情緒統計"""
+        """計算每家公司的文章數與相關度加權平均情緒分數"""
         logger.info("正在計算公司情緒統計...")
-        
+
         if expanded_df.empty:
             return pd.DataFrame()
 
-        # 移除無公司資訊的行
-        valid_df = expanded_df[expanded_df['company'].notna()].copy()
-        
+        valid_df = expanded_df[expanded_df["company"].notna()].copy()
         if valid_df.empty:
             return pd.DataFrame()
 
-        # 這裡假設已經有 final_score，因為 sentiment analyzer 已經計算了
-        if 'final_score' in valid_df.columns:
-            valid_df['weighted_score'] = valid_df['final_score'].astype(float)
-        else:
-             # Just in case fallback
-            logger.warning("未自 Dataframe 找到 final_score，使用預設值 0.5")
-            valid_df['weighted_score'] = 0.5
-        
-        # 按公司分組統計
-        company_stats = valid_df.groupby('company').agg(
-            total_articles=('summary', 'count'),
-            avg_weighted_score=('weighted_score', 'mean'),
-            whole_news_content=('summary', self._combine_news_content)
-        ).reset_index()
-        
-        # 按新聞數量排序
-        company_stats = company_stats.sort_values('total_articles', ascending=False)
+        rows = []
+        for company, group in valid_df.groupby("company", sort=False):
+            weights = group["relevance_weight"].astype(float)
+            scores = group["final_score"].astype(float)
+            total_weight = weights.sum()
+            weighted_avg = float((scores * weights).sum() / total_weight) if total_weight > 0 else float(scores.mean())
 
-        logger.info(f"分析了 {len(company_stats)} 家公司")
+            takeaways = group["company_takeaway"].tolist()
+            whole_content = self._combine_takeaways(takeaways)
+
+            rows.append(
+                {
+                    "company": company,
+                    "total_articles": len(group),
+                    "avg_weighted_score": round(weighted_avg, 2),
+                    "whole_news_content": whole_content,
+                    "_single_takeaway": takeaways[0].strip() if len(takeaways) == 1 else None,
+                }
+            )
+
+        company_stats = pd.DataFrame(rows)
+        company_stats = company_stats.sort_values(
+            ["total_articles", "avg_weighted_score"], ascending=[False, False]
+        ).reset_index(drop=True)
+
+        logger.info(f"共統計 {len(company_stats)} 家公司")
         return company_stats
-    
+
     @staticmethod
-    def _combine_news_content(summaries: pd.Series) -> str:
-        """將多則新聞摘要整合成一段文字"""
-        combined_content = []
-        for i, summary in enumerate(summaries, 1):
-            # 移除新聞提及公司的部分，只保留摘要內容
-            content = summary.split("新聞提及公司")[0].strip()
-            combined_content.append(f"第{i}則新聞:{content}")
-        
-        return " \\n ".join(combined_content)
-    
+    def _combine_takeaways(takeaways: List[str]) -> str:
+        """將同一家公司的多則個股重點整合成乾淨文字"""
+        return "\n".join(
+            f"第{i}則：{text.strip()}" for i, text in enumerate(takeaways, 1) if text and text.strip()
+        )
+
     def add_company_summary(self, company_stats: pd.DataFrame) -> pd.DataFrame:
-        """為每間公司的整合新聞內容生成總結 (平行化)"""
+        """為每家公司生成綜合總結：單篇直接沿用 company_takeaway，多篇才平行呼叫 LLM"""
         if company_stats.empty:
             return company_stats
 
-        logger.info("正在平行為各公司生成整合總結...")
-        
-        results = {}
-        total = len(company_stats)
-        completed = 0
-        
-        # 建立索引對應表 (因為 groupby 後的 index 可能不連續)
-        idx_list = list(company_stats.index)
-        
-        with concurrent.futures.ThreadPoolExecutor(max_workers=Config.MAX_WORKERS) as executor:
-            future_to_idx = {
-                executor.submit(
-                    self._generate_single_company_summary, 
-                    row['company'], 
-                    row['whole_news_content']
-                ): idx 
-                for idx, row in company_stats.iterrows()
-            }
-            
-            for future in concurrent.futures.as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                try:
-                    summary = future.result()
-                    results[idx] = summary
-                except Exception as e:
-                    logger.error(f"公司 {idx} 總結生成失敗: {e}")
-                    results[idx] = None
-                
-                completed += 1
-                if completed % 5 == 0:
-                    logger.info(f"公司總結進度: [{completed}/{total}]")
-        
-        # 填回結果
-        company_stats['company_summary'] = company_stats.index.map(lambda x: results.get(x))
-        
-        # 排除無效資料 (刪除 company_summary 為 None 的行)
+        results: Dict[int, Optional[str]] = {}
+        multi_article_indices: List[int] = []
+
+        for idx, row in company_stats.iterrows():
+            single = row.get("_single_takeaway")
+            if row["total_articles"] == 1 and isinstance(single, str) and self.validator.validate(single, row["company"]):
+                results[idx] = single
+            else:
+                multi_article_indices.append(idx)
+
+        logger.info(
+            f"公司總結：{len(results)} 家單篇新聞直接沿用重點，"
+            f"{len(multi_article_indices)} 家多篇新聞將平行生成綜合總結..."
+        )
+
+        if multi_article_indices:
+            completed = 0
+            total = len(multi_article_indices)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=Config.MAX_WORKERS) as executor:
+                future_to_idx = {
+                    executor.submit(
+                        self._generate_single_company_summary,
+                        company_stats.at[idx, "company"],
+                        company_stats.at[idx, "whole_news_content"],
+                    ): idx
+                    for idx in multi_article_indices
+                }
+
+                for future in concurrent.futures.as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    try:
+                        results[idx] = future.result()
+                    except Exception as exc:
+                        logger.error(f"公司 {company_stats.at[idx, 'company']} 總結生成失敗: {exc}")
+                        results[idx] = None
+
+                    completed += 1
+                    if completed % 5 == 0 or completed == total:
+                        logger.info(f"多篇公司總結進度: [{completed}/{total}]")
+
+        company_stats = company_stats.copy()
+        company_stats["company_summary"] = company_stats.index.map(lambda x: results.get(x))
+        if "_single_takeaway" in company_stats.columns:
+            company_stats = company_stats.drop(columns=["_single_takeaway"])
+
         original_count = len(company_stats)
-        company_stats = company_stats.dropna(subset=['company_summary'])
+        company_stats = company_stats.dropna(subset=["company_summary"]).reset_index(drop=True)
         filtered_count = len(company_stats)
-        
+
         if original_count != filtered_count:
-            logger.info(f"已排除 {original_count - filtered_count} 筆無效或格式錯誤的總結")
+            logger.info(f"已排除 {original_count - filtered_count} 筆無效的公司總結")
 
         logger.info("公司總結完成")
         return company_stats
-    
-    def _generate_single_company_summary(self, company_name: str, whole_content: str) -> Optional[str]:
-        """生成單一公司的總結"""
-        summary_prompt = Prompts.COMPANY_SUMMARY.format(
-            company_name=company_name,
-            whole_content=whole_content
-        )
-        
-        try:
-            response = ollama.chat(
-                model=self.ollama_model,
-                messages=[{"role": "user", "content": summary_prompt}]
-            )
-            company_summary = response['message']['content'].strip()
-            
-            # 驗證機制
-            is_valid = self.validator.validate(company_summary, company_name)
-            if not is_valid:
-                return None
-            
-            return company_summary
-        except Exception as e:
-            logger.error(f"生成公司總結失敗 ({company_name}): {e}")
-            return None
 
+    def _generate_single_company_summary(self, company_name: str, whole_content: str) -> Optional[str]:
+        """使用嚴格 JSON Schema 生成多篇新聞的綜合公司總結"""
+        user_prompt = Prompts.COMPANY_SUMMARY_USER.format(
+            company_name=company_name,
+            whole_content=whole_content,
+        )
+
+        try:
+            data = chat_json(
+                model=self.llm_model,
+                messages=[
+                    {"role": "system", "content": Prompts.COMPANY_SUMMARY_SYSTEM},
+                    {"role": "user", "content": user_prompt},
+                ],
+                schema_name="company_summary",
+                schema=Prompts.COMPANY_SUMMARY_SCHEMA,
+                temperature=0.2,
+                max_tokens=512,
+            )
+            company_summary = str(data.get("company_summary", "")).strip()
+            if not self.validator.validate(company_summary, company_name):
+                return None
+            return company_summary
+        except Exception as exc:
+            logger.error(f"生成公司總結失敗 ({company_name}): {exc}")
+            return None

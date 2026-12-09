@@ -1,51 +1,49 @@
 import logging
-import ollama
-from config import Config
-from prompts import Prompts
+import re
 
 logger = logging.getLogger("StockNewsCrawler")
 
+# 舊式對話開場白或系統拒絕特徵（搭配 JSON Schema 作為雙重防護）
+INVALID_PREFIXES = (
+    "好的，",
+    "好的,",
+    "當然，",
+    "根據您提供",
+    "以下是",
+    "這是有關",
+    "抱歉",
+    "很抱歉",
+    "無法處理",
+    "請提供",
+)
+
+
 class SummaryValidator:
-    """摘要驗證器"""
+    """確定性摘要驗證器（搭配 JSON Schema 結構化輸出，不再額外呼叫 LLM）"""
 
-    def __init__(self):
-        self.ollama_model = Config.OLLAMA_MODEL
+    MIN_LENGTH = 10
 
-    def validate(self, summary, company_name):
+    def validate(self, summary: str, company_name: str = "") -> bool:
         """
-        驗證摘要是否符合標準
-        :param summary: 待驗證的摘要內容
-        :param company_name: 目標公司名稱
-        :return: (bool) True 表示合格, False 表示不合格
+        以規則檢查摘要品質：
+        1. 非空且達最低長度
+        2. 不含對話開場白或系統錯誤／拒絕語句
         """
-        if not summary or len(summary) < 5:
-            # 內容過短直接視為無效
+        if not isinstance(summary, str):
             return False
 
-        prompt = Prompts.SUMMARY_VALIDATION.format(
-            summary=summary,
-            company_name=company_name
-        )
-
-        try:
-            response = ollama.chat(
-                model=self.ollama_model,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            result = response['message']['content'].strip().upper()
-            
-            # 簡單判斷：只要包含 YES 就當作通過
-            if "YES" in result:
-                return True
-            else:
-                logger.warning(f"摘要驗證未通過 ({company_name}): {result}")
-                logger.debug(f"被拒絕的摘要: {summary[:50]}...")
-                return False
-                
-        except Exception as e:
-            logger.error(f"驗證過程發生錯誤: {e}")
-            # 若驗證過程出錯，保守起見保留內容，或視需求決定策略。
-            # 這裡假設若 LLM 壞了，就不因為驗證失敗而丟失資料，暫回 True。
-            # 但使用者要求嚴格檢查，也可以回 False。
-            # 考慮到依賴性，這裡回 False 比較安全 (避免顯示錯誤資訊)
+        cleaned = summary.strip()
+        if len(cleaned) < self.MIN_LENGTH:
+            logger.warning(f"摘要過短未通過驗證 ({company_name}): {cleaned!r}")
             return False
+
+        if any(cleaned.startswith(prefix) for prefix in INVALID_PREFIXES):
+            logger.warning(f"摘要含系統對話前綴 ({company_name}): {cleaned[:40]}...")
+            return False
+
+        # 避免整段只有符號或空白
+        if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned):
+            logger.warning(f"摘要無有效文字 ({company_name})")
+            return False
+
+        return True
