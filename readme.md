@@ -4,7 +4,7 @@
 
 ## 🌟 功能特色
 - **自動爬蟲**：平行爬取鉅亨網、工商時報、經濟日報盤後到隔日盤前新聞
-- **AI 智能分析**：使用 Ollama (預設模型 `ministral-3:3b`) 生成新聞摘要與情緒分析
+- **AI 智能分析**：使用遠端 Qwen 服務生成新聞摘要與情緒分析
 - **多維度評分**：結合 AI 語意分析與 FinBERT 模型進行加權情緒評分
 - **數據洞察**：自動歸戶統計各公司新聞文章數、平均情緒分數，並生成公司總結
 - **自動報告**：每日自動寄送 Email 報告（含 HTML 表格與 CSV 附件）
@@ -21,7 +21,7 @@
 +---utils
 |   |   date_utils.py       # 日期與時間計算工具
 |   |   logger.py           # 日誌工具
-|   |   ollama_service.py   # Ollama 服務管理
+|   |   llm_client.py       # 遠端模型 API 客戶端
 |
 +---crawler                 # 新聞爬蟲模組 (CNYES, ECO, CTEE)
 +---email_sender            # Email 發送模組
@@ -32,7 +32,7 @@
 
 ### 1. 系統環境
 - Python 3.8+
-- [Ollama](https://ollama.com/) (需安裝並啟動)
+- 可連到遠端 Qwen 服務（目前使用 Tailscale 網路）
 
 ### 2. 安裝 Python 套件
 ```bash
@@ -43,11 +43,10 @@ pip install -r requirements.txt
 playwright install
 ```
 
-### 3. 下載 Ollama 模型
-預設使用 `ministral-3:3b`，您也可以在 `.env` 中更改。
-```bash
-ollama pull ministral-3:3b
-```
+### 3. 連線遠端模型
+在 `.env` 設定 `LLM_MODEL`、`LLM_BASE_URL`（含 `/v1`）與
+`LLM_API_KEY_FILE`。金鑰檔請放在版控目錄外，並確保執行電腦可連到服務端點。
+程式會先確認遠端模型存在，再執行摘要、情緒分析與公司分析。
 
 ## 🚀 設定與使用
 
@@ -60,8 +59,10 @@ cp .env.example .env
 或直接建立 `.env` 檔案：
 
 ```ini
-# Ollama 模型設定
-OLLAMA_MODEL=ministral-3:3b
+# 遠端 Qwen 模型設定
+LLM_MODEL=qwen4-35b-a3b-ud-q4_k_xl
+LLM_BASE_URL=http://YOUR_TAILSCALE_IP:8080/v1
+LLM_API_KEY_FILE=C:/Users/your-name/.config/AI-stock-analyzer/strata-api-key
 
 # Email 發送設定 (建議使用 Gmail 應用程式密碼)
 EMAIL_SENDER=your_email@gmail.com
